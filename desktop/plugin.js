@@ -70,6 +70,15 @@ const MESSAGES = {
     released: n => `Released ${n} session lock${n === 1 ? '' : 's'}`,
     nothingToRelease: 'Nothing to release',
     releaseFailed: error => `Release failed: ${error}`,
+    errInvalidScope: 'The release request named an unknown scope.',
+    errSessionIdRequired: 'The release request needs a session id.',
+    errConfirmRequired: 'Releasing a live lock needs confirmation.',
+    errRegistryUnreadable: detail =>
+      detail
+        ? `The session-lock registry is not valid JSON: ${detail}`
+        : 'The session-lock registry is not valid JSON.',
+    errRegistryMalformed: 'The session-lock registry is malformed: no entries list.',
+    errBackupFailed: 'Could not write a backup of the registry; nothing was changed.',
     confirmAllTitle: 'Release every session lock?',
     confirmAllBody:
       'This deletes every lease, whichever device or platform created it. If an owner process is still alive (another computer has this chat open, for example), both clients can write the same conversation afterwards.',
@@ -111,6 +120,13 @@ const MESSAGES = {
     released: n => `已释放 ${n} 个会话锁`,
     nothingToRelease: '没有可释放的会话锁',
     releaseFailed: error => `释放失败：${error}`,
+    errInvalidScope: '释放请求里的 scope 取值无效。',
+    errSessionIdRequired: '释放请求缺少 session_id。',
+    errConfirmRequired: '释放活着的持有者需要确认。',
+    errRegistryUnreadable: detail =>
+      detail ? `会话锁注册表不是合法 JSON：${detail}` : '会话锁注册表不是合法 JSON。',
+    errRegistryMalformed: '会话锁注册表结构异常：缺少 entries 列表。',
+    errBackupFailed: '无法写入会话锁注册表备份，未做任何修改。',
     confirmAllTitle: '释放全部会话锁？',
     confirmAllBody:
       '会把当前所有会话的锁全部删掉，不管它是哪个设备、哪个平台留下的。如果某个锁的持有进程还活着（比如另一台电脑正开着这个会话），两边可能同时写同一段对话。',
@@ -123,6 +139,40 @@ const MESSAGES = {
       `「${name}」（pid ${pid}）的持有者已经不在了，这是残留的锁，释放是安全的。`,
     confirmLabel: '释放'
   }
+}
+
+// Status codes the backend's `detail.code` names, mapped to this plugin's own table.
+const ERROR_KEYS = {
+  invalid_scope: 'errInvalidScope',
+  session_id_required: 'errSessionIdRequired',
+  confirm_required: 'errConfirmRequired',
+  registry_unreadable: 'errRegistryUnreadable',
+  registry_malformed: 'errRegistryMalformed',
+  backup_failed: 'errBackupFailed'
+}
+
+// ctx.rest rejects with an Error whose message is "<status>: <response body>"; the
+// backend sends {"detail": {"code", "message", "info"?}}. Prefer the chip's i18n
+// table for a known code, then the English message the backend wrote.
+function errorText(err, t) {
+  const raw = String((err && err.message) || err)
+  const brace = raw.indexOf('{')
+  if (brace >= 0) {
+    try {
+      const body = JSON.parse(raw.slice(brace))
+      const detail = body && body.detail
+      if (detail && typeof detail === 'object') {
+        const key = ERROR_KEYS[detail.code]
+        if (key) return t(key, detail.info || '')
+        if (detail.message) return String(detail.message)
+      } else if (typeof detail === 'string' && detail) {
+        return detail
+      }
+    } catch {
+      /* not JSON — fall through to the raw text */
+    }
+  }
+  return raw
 }
 
 function fmtAge(seconds, t) {
@@ -231,7 +281,7 @@ function LockChip() {
       setOpen(false)
       refresh()
     } catch (err) {
-      const text = String((err && err.message) || err)
+      const text = errorText(err, t)
       setError(text)
       host.notify({ kind: 'error', message: t('releaseFailed', text) })
     }
@@ -329,7 +379,7 @@ function LockChip() {
           query.error
             ? jsx('div', {
                 className: 'rounded-md bg-destructive/10 px-2 py-1.5 text-xs text-destructive',
-                children: t('backendDown', String(query.error.message || query.error))
+                children: t('backendDown', errorText(query.error, t))
               })
             : null,
           jsx(DialogFooter, {

@@ -14,6 +14,11 @@ Every write happens under the SAME file lock the runtime uses, backs the file up
 appends an audit line. Releasing a lease whose owner process is STILL ALIVE lets two clients
 write one chat at once — that is why "session"/"all" need an explicit ``confirm`` and the UI
 warns; "dead" only drops entries whose owner is provably gone.
+
+The backup copies and the audit log belong to this plugin, not to core: they live under
+``plugins.plugin_storage.plugin_data_dir("session-lock")`` (``backups/`` and ``audit.log``).
+Errors carry a stable ``code`` and an English-first ``message``; the Desktop chip maps the
+code to its own i18n table (``desktop/plugin.js``).
 """
 from __future__ import annotations
 
@@ -28,6 +33,7 @@ from pydantic import BaseModel
 
 from hermes_cli import active_sessions as registry
 from hermes_constants import get_hermes_home
+from plugins.plugin_storage import plugin_data_dir
 
 router = APIRouter()
 
@@ -43,11 +49,19 @@ def _lock_path() -> Path:
 
 
 def _backup_dir() -> Path:
-    return Path(get_hermes_home()) / "runtime" / "session-lock-backups"
+    return plugin_data_dir("session-lock") / "backups"
 
 
 def _audit_path() -> Path:
-    return Path(get_hermes_home()) / "runtime" / "session-lock-audit.log"
+    return plugin_data_dir("session-lock") / "audit.log"
+
+
+def _error(status: int, code: str, message: str, info: str = "") -> HTTPException:
+    """An error the chip can translate: a stable ``code`` plus an English-first ``message``."""
+    detail: dict[str, Any] = {"code": code, "message": message}
+    if info:
+        detail["info"] = info
+    return HTTPException(status, detail)
 
 
 def _load(state: Path) -> list[dict[str, Any]]:
@@ -57,21 +71,37 @@ def _load(state: Path) -> list[dict[str, Any]]:
         return []
     try:
         raw = json.loads(state.read_text(encoding="utf-8-sig"))
-    except Exception as exc:  # noqa: BLE001 - surfaced to the caller verbatim
-        raise HTTPException(409, f"会话锁注册表不是合法 JSON：{exc}") from exc
+    except Exception as exc:  # noqa: BLE001 - surfaced to the caller as info
+        raise _error(
+            409, "registry_unreadable", "Active-session registry is not valid JSON.", str(exc)
+        ) from exc
     entries = raw.get("entries") if isinstance(raw, dict) else raw
     if not isinstance(entries, list):
-        raise HTTPException(409, "会话锁注册表结构异常：缺少 entries 列表")
+        raise _error(
+            409, "registry_malformed", "Active-session registry is malformed: no entries list."
+        )
     return [entry for entry in entries if isinstance(entry, dict)]
 
 
 def _backup(state: Path) -> str | None:
+    """Copy the registry into the plugin's own data dir; refuse the release if that fails."""
     if not state.exists():
         return None
-    dest_dir = _backup_dir()
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    dest = dest_dir / f"active_sessions-{time.strftime('%Y%m%d-%H%M%S')}.json"
-    shutil.copy2(state, dest)
+    try:
+        dest_dir = _backup_dir()
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest = dest_dir / (
+            f"active_sessions-{time.strftime('%Y%m%d-%H%M%S')}-"
+            f"{time.time_ns() % 1_000_000_000:09d}.json"
+        )
+        shutil.copy2(state, dest)
+    except OSError as exc:
+        raise _error(
+            500,
+            "backup_failed",
+            "Could not write a backup of the session-lock registry; nothing was changed.",
+            str(exc),
+        ) from exc
     olds = sorted(dest_dir.glob("active_sessions-*.json"))
     for stale in olds[:-_BACKUP_KEEP]:
         try:
@@ -172,11 +202,13 @@ class ReleaseRequest(BaseModel):
 def release(body: ReleaseRequest) -> dict[str, Any]:
     scope = (body.scope or "").strip().lower()
     if scope not in {"session", "all", "dead"}:
-        raise HTTPException(400, "scope 只能是 session / all / dead")
+        raise _error(400, "invalid_scope", "scope must be one of: session, all, dead.")
     if scope == "session" and not (body.session_id or "").strip():
-        raise HTTPException(400, "scope=session 需要 session_id")
+        raise _error(400, "session_id_required", "scope=session needs a session_id.")
     if scope in {"session", "all"} and not body.confirm:
-        raise HTTPException(400, "强制释放活着的持有者需要 confirm=true")
+        raise _error(
+            400, "confirm_required", "Releasing a live holder requires confirm=true."
+        )
 
     state, lock = _state_path(), _lock_path()
     removed: list[dict[str, Any]] = []

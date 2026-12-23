@@ -25,7 +25,9 @@ Other systems, by hand:
 
     hermes config set plugins.enabled '["session-lock"]'
 
-`install\uninstall.bat` removes the two plugin folders. Session data is not touched.
+`install\uninstall.bat` removes the two plugin folders. Session data is not touched; the plugin's
+own `plugin-data/session-lock/` folder (backups and audit log) is kept, remove it by hand if you
+want it gone.
 
 ## Using it
 
@@ -46,10 +48,16 @@ defaults to the OS language.
 ## What it changes on disk
 
 The backend takes `runtime/active_sessions.lock` (the same lock the runtime uses) before reading or
-writing the registry, copies the file to `runtime/session-lock-backups/` first (last 30 kept), and
-appends one line to `runtime/session-lock-audit.log` per release. Entries go back through the
-runtime's own serializer. A registry that does not parse is reported as `409` and left alone rather
-than replaced with an empty one.
+writing the registry, copies the file to `<hermes home>/plugin-data/session-lock/backups/` first
+(last 30 kept), and appends one line to `<hermes home>/plugin-data/session-lock/audit.log` per
+release. Both belong to this plugin's own data directory
+(`plugins.plugin_storage.plugin_data_dir("session-lock")`), not to core's `runtime/`. Entries go
+back through the runtime's own serializer. A registry that does not parse is reported as `409` and
+left alone rather than replaced with an empty one.
+
+Errors answer with a stable `code` and an English-first `message`
+(`{"detail": {"code": "confirm_required", "message": "..."}}`); the Desktop chip maps the code
+through its own i18n table (English and Chinese ship with the plugin).
 
 Releasing a record does not stop anything that is running. It removes the fence and nothing else.
 
@@ -73,7 +81,8 @@ The backend half has to be on the machine whose registry you want to change, sin
 file lives. The UI half can be anywhere: it calls whichever backend the app is connected to. With a
 remote backend the chip acts on the remote machine, not on the one you are typing on.
 
-Tested on Hermes Agent v0.22.5, Windows 11. Older builds without the dashboard plugin mount will show
+Tested on Hermes Agent v1.0.7, Windows 11; requires Hermes Agent >=0.22.6 (the registry file lock
+takes a timeout argument from 0.22.6 on). Older builds without the dashboard plugin mount will show
 the chip and report the backend as unavailable.
 
 MIT.

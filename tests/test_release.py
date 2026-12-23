@@ -131,6 +131,36 @@ try:
     check("session release without confirm is refused", False, "no exception")
 except HTTPException as exc:
     check("session release without confirm is refused", exc.status_code == 400, str(exc.status_code))
+    detail = exc.detail if isinstance(exc.detail, dict) else {}
+    check("refusal carries the confirm_required code", detail.get("code") == "confirm_required", str(detail))
+    message = detail.get("message")
+    check(
+        "refusal message is English-first",
+        isinstance(message, str) and bool(message) and message.isascii(),
+        str(detail),
+    )
+
+print("\n[scope / session_id validation]")
+try:
+    api.release(api.ReleaseRequest(scope="nope"))
+    check("unknown scope is refused", False, "no exception")
+except HTTPException as exc:
+    detail = exc.detail if isinstance(exc.detail, dict) else {}
+    check(
+        "unknown scope is refused with invalid_scope",
+        exc.status_code == 400 and detail.get("code") == "invalid_scope",
+        str(detail),
+    )
+try:
+    api.release(api.ReleaseRequest(scope="session"))
+    check("missing session_id is refused", False, "no exception")
+except HTTPException as exc:
+    detail = exc.detail if isinstance(exc.detail, dict) else {}
+    check(
+        "missing session_id is refused with session_id_required",
+        exc.status_code == 400 and detail.get("code") == "session_id_required",
+        str(detail),
+    )
 
 print("\n[scope=session with confirm]")
 res = api.release(api.ReleaseRequest(scope="session", session_id="sess-alive", confirm=True))
@@ -138,10 +168,64 @@ check("the live lease is removed", [e["session_id"] for e in res["removed"]] == 
 check("registry is empty afterwards", len(res["remaining"]) == 0)
 
 print("\n[audit + backups]")
-audit = home / "runtime" / "session-lock-audit.log"
+data_dir = home / "plugin-data" / "session-lock"
+audit = data_dir / "audit.log"
 lines = audit.read_text(encoding="utf-8").splitlines() if audit.exists() else []
 check("two audit lines", len(lines) == 2, str(len(lines)))
-check("backups on disk", len(list((home / "runtime" / "session-lock-backups").glob("*.json"))) >= 1)
+check("backups on disk", len(list((data_dir / "backups").glob("*.json"))) >= 1)
+check(
+    "nothing of the plugin's written under core runtime/",
+    not (home / "runtime" / "session-lock-backups").exists()
+    and not (home / "runtime" / "session-lock-audit.log").exists(),
+)
+
+print("\n[backup failure]")
+state.write_text(
+    json.dumps(
+        {
+            "entries": [
+                {
+                    "lease_id": "lease-dead2",
+                    "session_id": "sess-dead2",
+                    "surface": "remote",
+                    "pid": 999999,
+                    "process_start_time": my_start,
+                    "started_at": now - 10,
+                    "updated_at": now - 10,
+                    "track_liveness": True,
+                    "metadata": {},
+                }
+            ]
+        }
+    ),
+    encoding="utf-8",
+)
+
+
+def _no_data_dir():
+    raise FileNotFoundError("plugin data dir is gone")
+
+
+_orig_backup_dir = api._backup_dir
+api._backup_dir = _no_data_dir
+try:
+    api.release(api.ReleaseRequest(scope="dead"))
+    check("backup failure is reported", False, "no exception")
+except HTTPException as exc:
+    detail = exc.detail if isinstance(exc.detail, dict) else {}
+    check(
+        "backup failure is 500 backup_failed",
+        exc.status_code == 500 and detail.get("code") == "backup_failed",
+        str(detail),
+    )
+    check(
+        "backup failure message is English-first",
+        bool(detail.get("message")) and str(detail.get("message")).isascii(),
+        str(detail),
+    )
+finally:
+    api._backup_dir = _orig_backup_dir
+check("registry untouched after a refused backup", "sess-dead2" in state.read_text(encoding="utf-8"))
 
 print("\n[corrupt registry]")
 state.write_text("{not json", encoding="utf-8")
@@ -150,7 +234,23 @@ try:
     check("corrupt registry is reported", False, "no exception")
 except HTTPException as exc:
     check("corrupt registry is reported as 409", exc.status_code == 409, str(exc.status_code))
+    detail = exc.detail if isinstance(exc.detail, dict) else {}
+    check("corrupt registry carries the registry_unreadable code", detail.get("code") == "registry_unreadable", str(detail))
+    check("corrupt registry detail stays English-first", str(detail.get("message", "")).isascii(), str(detail))
 check("corrupt registry left untouched", state.read_text(encoding="utf-8") == "{not json")
+
+print("\n[malformed registry]")
+state.write_text(json.dumps({"not_entries": []}), encoding="utf-8")
+try:
+    api.list_leases()
+    check("malformed registry is reported", False, "no exception")
+except HTTPException as exc:
+    detail = exc.detail if isinstance(exc.detail, dict) else {}
+    check(
+        "malformed registry is 409 registry_malformed",
+        exc.status_code == 409 and detail.get("code") == "registry_malformed",
+        str(detail),
+    )
 
 print("\n" + ("FAILED: " + ", ".join(failures) if failures else "all checks passed"))
 print(f"(temp home: {home})")
